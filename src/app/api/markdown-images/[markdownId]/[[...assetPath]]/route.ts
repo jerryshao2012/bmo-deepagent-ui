@@ -1,11 +1,135 @@
+import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
+import { createClient } from "redis";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const MAX_REQUEST_BYTES = 51 * 1024 * 1024;
+const REDIS_ASSET_PREFIX = "markdown_asset:";
+const REDIS_ASSET_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+type AssetRedisClient = {
+  isOpen: boolean;
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, options?: { EX?: number }): Promise<unknown>;
+  del(key: string): Promise<unknown>;
+};
+
+declare global {
+  var __assetRedisClientPromise: Promise<AssetRedisClient> | undefined;
+}
+
+async function getAssetRedisClient(): Promise<AssetRedisClient | null> {
+  const url = process.env.REDIS_URL;
+  if (!url) return null;
+
+  if (!globalThis.__assetRedisClientPromise) {
+    const client = createClient({ url });
+    client.on("error", (err) =>
+      console.error("[Markdown Images] Redis error:", err)
+    );
+    globalThis.__assetRedisClientPromise = client
+      .connect()
+      .then(() => client as unknown as AssetRedisClient)
+      .catch((err) => {
+        globalThis.__assetRedisClientPromise = undefined;
+        throw err;
+      });
+  }
+
+  const client = await globalThis.__assetRedisClientPromise;
+  if (!client || !client.isOpen) {
+    globalThis.__assetRedisClientPromise = undefined;
+    return getAssetRedisClient();
+  }
+  return client;
+}
+
+async function handleRedisMarkdownImageRequest(
+  request: NextRequest,
+  markdownId: string,
+  assetPath: string[] | undefined
+): Promise<Response> {
+  const redis = await getAssetRedisClient();
+  if (!redis) return errorResponse("Redis is not configured", 502);
+
+  try {
+    if (request.method === "POST") {
+      const formData = await request.formData();
+      const files = formData
+        .getAll("files")
+        .filter((entry): entry is File => entry instanceof File);
+      if (files.length === 0) {
+        return errorResponse("No files uploaded", 400);
+      }
+
+      const assets = [];
+      for (const file of files) {
+        const id = randomUUID();
+        const bytes = Buffer.from(await file.arrayBuffer());
+        const contentType = file.type || "application/octet-stream";
+        const filename = file.name || "attachment";
+        await redis.set(
+          `${REDIS_ASSET_PREFIX}${markdownId}:${id}`,
+          JSON.stringify({
+            id,
+            filename,
+            content_type: contentType,
+            size: bytes.length,
+            data: bytes.toString("base64"),
+          }),
+          { EX: REDIS_ASSET_TTL_SECONDS }
+        );
+        assets.push({
+          id,
+          filename,
+          content_type: contentType,
+          size: bytes.length,
+        });
+      }
+
+      return Response.json({ assets, errors: [] }, { status: 200 });
+    }
+
+    if (request.method === "GET") {
+      const assetId = assetPath?.[0];
+      if (!assetId) return errorResponse("Image asset ID is required", 405);
+      const raw = await redis.get(`${REDIS_ASSET_PREFIX}${markdownId}:${assetId}`);
+      if (!raw) return errorResponse("Asset not found", 404);
+
+      const stored = JSON.parse(raw) as {
+        filename: string;
+        content_type: string;
+        data: string;
+      };
+      const bytes = Buffer.from(stored.data, "base64");
+      const isDownload = assetPath?.[1] === "download";
+      const safeName = (stored.filename || "attachment").replace(/["\\\r\n]/g, "_");
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          "Content-Type": stored.content_type || "application/octet-stream",
+          "Content-Length": String(bytes.length),
+          "Content-Disposition": `${isDownload ? "attachment" : "inline"}; filename="${safeName}"`,
+          "Cache-Control": "private, max-age=3600",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+
+    if (request.method === "DELETE") {
+      return Response.json({ deleted: true }, { status: 200 });
+    }
+
+    return errorResponse("Method not allowed", 405);
+  } catch (err) {
+    console.error("[Markdown Images] Redis operation failed:", err);
+    return errorResponse("Markdown image storage is unavailable", 502);
+  }
+}
 
 type RouteContext = {
   params: Promise<{ markdownId: string; assetPath?: string[] }>;
@@ -60,17 +184,21 @@ async function proxyMarkdownImageRequest(
     return errorResponse("Image mutation path is invalid", 405);
   }
 
+  const contentLength = Number(request.headers.get("content-length") || "0");
+  if (contentLength > MAX_REQUEST_BYTES) {
+    return errorResponse("Image upload request is too large", 413);
+  }
+
+  if (process.env.REDIS_URL) {
+    return handleRedisMarkdownImageRequest(request, markdownId, assetPath);
+  }
+
   const authorization = backendAuthorization(request);
   if (!authorization) {
     return errorResponse(
       "Markdown image backend credentials are not configured",
       401
     );
-  }
-
-  const contentLength = Number(request.headers.get("content-length") || "0");
-  if (contentLength > MAX_REQUEST_BYTES) {
-    return errorResponse("Image upload request is too large", 413);
   }
 
   const body = request.method === "POST" ? await request.formData() : undefined;

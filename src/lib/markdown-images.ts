@@ -1,8 +1,11 @@
+import { upload as uploadToVercelBlob } from "@vercel/blob/client";
 import {
   EXTENDED_MARKDOWN_ATTACHMENT_UPLOADS_ENABLED,
   isMarkdownAttachmentAsset,
   isSupportedMarkdownAttachmentFile,
 } from "./markdown-attachment-types";
+
+const DIRECT_BLOB_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
 
 export const MAX_MARKDOWN_ASSET_BYTES = 10 * 1024 * 1024;
 export const MAX_MARKDOWN_ASSET_COUNT = 5;
@@ -346,6 +349,47 @@ export async function uploadMarkdownAssets(
   markdownId: string,
   files: readonly File[]
 ): Promise<MarkdownAssetUploadResponse> {
+  const needsDirectBlob = files.some(
+    (file) => file.size > DIRECT_BLOB_UPLOAD_THRESHOLD_BYTES
+  );
+
+  if (needsDirectBlob) {
+    const blobAssets: Array<{
+      id: string;
+      filename: string;
+      content_type: string;
+      size: number;
+      blobUrl: string;
+    }> = [];
+    for (const file of files) {
+      const id = crypto.randomUUID();
+      const blob = await uploadToVercelBlob(
+        `markdown-assets/${markdownId}/${id}-${file.name || "attachment"}`,
+        file,
+        {
+          access: "private",
+          handleUploadUrl: `${imageApiPath(markdownId)}/blob-upload`,
+        }
+      );
+      blobAssets.push({
+        id,
+        filename: file.name || "attachment",
+        content_type: file.type || "application/octet-stream",
+        size: file.size,
+        blobUrl: blob.url,
+      });
+    }
+    const response = await checkedResponse(
+      await fetch(imageApiPath(markdownId), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ blobAssets }),
+      }),
+      "Image upload"
+    );
+    return response.json() as Promise<MarkdownAssetUploadResponse>;
+  }
+
   const formData = new FormData();
   files.forEach((file) => formData.append("files", file));
   const response = await checkedResponse(

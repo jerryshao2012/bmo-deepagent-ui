@@ -1,3 +1,4 @@
+import { del as delBlob, list as listBlobs } from "@vercel/blob";
 import { NextRequest } from "next/server";
 import { createClient } from "redis";
 
@@ -127,6 +128,42 @@ async function readThreadState(threadId: string): Promise<ThreadState> {
   };
 }
 
+const ASSET_REF_RE =
+  /\/__markdown-(?:image|attachment)\/([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/gi;
+const BLOB_PRUNE_GRACE_MS = 5_000;
+
+async function pruneUnreferencedBlobs(
+  threadId: string,
+  content: string
+): Promise<void> {
+  if (!process.env.BLOB_READ_WRITE_TOKEN) return;
+  try {
+    const referencedIds = new Set<string>();
+    for (const match of content.matchAll(ASSET_REF_RE)) {
+      if (match[1]) referencedIds.add(match[1].toLowerCase());
+    }
+    const prefix = `markdown-assets/${threadId}/`;
+    const { blobs } = await listBlobs({ prefix });
+    const now = Date.now();
+    const toDelete = blobs
+      .filter((blob) => {
+        if (now - blob.uploadedAt.getTime() < BLOB_PRUNE_GRACE_MS) return false;
+        const rest = blob.pathname.slice(prefix.length);
+        const idMatch = rest.match(
+          /^([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})-/i
+        );
+        if (!idMatch) return false;
+        return !referencedIds.has(idMatch[1].toLowerCase());
+      })
+      .map((blob) => blob.url);
+    if (toDelete.length > 0) {
+      await delBlob(toDelete);
+    }
+  } catch (err) {
+    console.error("[WS Fallback] Blob prune failed:", err);
+  }
+}
+
 async function persistThreadToRedis(
   threadId: string,
   content: string
@@ -136,6 +173,7 @@ async function persistThreadToRedis(
   await redis.set(`${REDIS_KEY_PREFIX}${threadId}`, content, {
     EX: REDIS_TTL_SECONDS,
   });
+  void pruneUnreferencedBlobs(threadId, content);
 }
 
 // ── Subscriber helpers ───────────────────────────────────────────────────

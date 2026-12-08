@@ -1,4 +1,10 @@
 import { randomUUID } from "node:crypto";
+import {
+  del as delBlob,
+  get as getBlob,
+  list as listBlobs,
+  put as putBlob,
+} from "@vercel/blob";
 import { NextRequest } from "next/server";
 import { createClient } from "redis";
 import { officeFamilyForFilename } from "@/lib/markdown-attachment-types";
@@ -59,6 +65,52 @@ async function handleRedisMarkdownImageRequest(
 
   try {
     if (request.method === "POST") {
+      const reqContentType = request.headers.get("content-type") || "";
+      if (reqContentType.includes("application/json")) {
+        const body = (await request.json()) as {
+          blobAssets?: Array<{
+            id?: string;
+            filename?: string;
+            content_type?: string;
+            size?: number;
+            blobUrl?: string;
+          }>;
+        };
+        const items = Array.isArray(body?.blobAssets) ? body.blobAssets : [];
+        if (items.length === 0) {
+          return errorResponse("No blob assets provided", 400);
+        }
+        const assets = [];
+        for (const item of items) {
+          if (typeof item.blobUrl !== "string" || !item.blobUrl) {
+            return errorResponse("Invalid blobUrl", 400);
+          }
+          const id =
+            typeof item.id === "string" && UUID_RE.test(item.id)
+              ? item.id
+              : randomUUID();
+          const filename = item.filename || "attachment";
+          const contentType =
+            officeFamilyForFilename(filename) !== null
+              ? "application/octet-stream"
+              : item.content_type || "application/octet-stream";
+          const size = typeof item.size === "number" ? item.size : 0;
+          await redis.set(
+            `${REDIS_ASSET_PREFIX}${markdownId}:${id}`,
+            JSON.stringify({
+              id,
+              filename,
+              content_type: contentType,
+              size,
+              blobUrl: item.blobUrl,
+            }),
+            { EX: REDIS_ASSET_TTL_SECONDS }
+          );
+          assets.push({ id, filename, content_type: contentType, size });
+        }
+        return Response.json({ assets, errors: [] }, { status: 200 });
+      }
+
       const formData = await request.formData();
       const files = formData
         .getAll("files")
@@ -67,6 +119,7 @@ async function handleRedisMarkdownImageRequest(
         return errorResponse("No files uploaded", 400);
       }
 
+      const useBlob = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
       const assets = [];
       for (const file of files) {
         const id = randomUUID();
@@ -76,17 +129,41 @@ async function handleRedisMarkdownImageRequest(
           officeFamilyForFilename(filename) !== null
             ? "application/octet-stream"
             : file.type || "application/octet-stream";
-        await redis.set(
-          `${REDIS_ASSET_PREFIX}${markdownId}:${id}`,
-          JSON.stringify({
-            id,
-            filename,
-            content_type: contentType,
-            size: bytes.length,
-            data: bytes.toString("base64"),
-          }),
-          { EX: REDIS_ASSET_TTL_SECONDS }
-        );
+
+        if (useBlob) {
+          const blob = await putBlob(
+            `markdown-assets/${markdownId}/${id}-${filename}`,
+            bytes,
+            {
+              access: "private",
+              contentType,
+              addRandomSuffix: false,
+            }
+          );
+          await redis.set(
+            `${REDIS_ASSET_PREFIX}${markdownId}:${id}`,
+            JSON.stringify({
+              id,
+              filename,
+              content_type: contentType,
+              size: bytes.length,
+              blobUrl: blob.url,
+            }),
+            { EX: REDIS_ASSET_TTL_SECONDS }
+          );
+        } else {
+          await redis.set(
+            `${REDIS_ASSET_PREFIX}${markdownId}:${id}`,
+            JSON.stringify({
+              id,
+              filename,
+              content_type: contentType,
+              size: bytes.length,
+              data: bytes.toString("base64"),
+            }),
+            { EX: REDIS_ASSET_TTL_SECONDS }
+          );
+        }
         assets.push({
           id,
           filename,
@@ -107,24 +184,45 @@ async function handleRedisMarkdownImageRequest(
       const stored = JSON.parse(raw) as {
         filename: string;
         content_type: string;
-        data: string;
+        size?: number;
+        data?: string;
+        blobUrl?: string;
       };
-      const bytes = Buffer.from(stored.data, "base64");
       const isDownload = assetPath?.[1] === "download";
       const safeName = (stored.filename || "attachment").replace(/["\\\r\n]/g, "_");
-      return new Response(bytes, {
-        status: 200,
-        headers: {
-          "Content-Type": stored.content_type || "application/octet-stream",
-          "Content-Length": String(bytes.length),
-          "Content-Disposition": `${isDownload ? "attachment" : "inline"}; filename="${safeName}"`,
-          "Cache-Control": "private, max-age=3600",
-          "X-Content-Type-Options": "nosniff",
-        },
-      });
+      const headers: Record<string, string> = {
+        "Content-Type": stored.content_type || "application/octet-stream",
+        "Content-Disposition": `${isDownload ? "attachment" : "inline"}; filename="${safeName}"`,
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+      };
+
+      if (stored.blobUrl) {
+        const blobResult = await getBlob(stored.blobUrl, { access: "private" });
+        if (!blobResult || blobResult.statusCode !== 200 || !blobResult.stream) {
+          return errorResponse("Asset not found", 404);
+        }
+        if (typeof stored.size === "number") {
+          headers["Content-Length"] = String(stored.size);
+        }
+        return new Response(blobResult.stream, { status: 200, headers });
+      }
+
+      if (!stored.data) return errorResponse("Asset not found", 404);
+      const bytes = Buffer.from(stored.data, "base64");
+      headers["Content-Length"] = String(bytes.length);
+      return new Response(bytes, { status: 200, headers });
     }
 
     if (request.method === "DELETE") {
+      if (process.env.BLOB_READ_WRITE_TOKEN) {
+        const { blobs } = await listBlobs({
+          prefix: `markdown-assets/${markdownId}/`,
+        });
+        if (blobs.length > 0) {
+          await delBlob(blobs.map((b) => b.url));
+        }
+      }
       return Response.json({ deleted: true }, { status: 200 });
     }
 

@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { createClient } from "redis";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs"; // nodejs runtime to maintain in-memory state
@@ -50,6 +51,40 @@ declare global {
     | ((threadId: string, content: string, immediate?: boolean) => void)
     | undefined;
   var __sseLoad: ((threadId: string) => ThreadState) | undefined;
+  var __redisClientPromise: Promise<SyncRedisClient> | undefined;
+}
+
+type SyncRedisClient = {
+  isOpen: boolean;
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, options?: { EX?: number }): Promise<unknown>;
+};
+
+const REDIS_KEY_PREFIX = "markdown_thread:";
+const REDIS_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
+
+async function getRedisClient(): Promise<SyncRedisClient | null> {
+  const url = process.env.REDIS_URL;
+  if (!url || typeof globalThis.__sseLoad === "function") return null;
+
+  if (!globalThis.__redisClientPromise) {
+    const client = createClient({ url });
+    client.on("error", (err) => console.error("[WS Fallback] Redis error:", err));
+    globalThis.__redisClientPromise = client
+      .connect()
+      .then(() => client as unknown as SyncRedisClient)
+      .catch((err) => {
+        globalThis.__redisClientPromise = undefined;
+        throw err;
+      });
+  }
+
+  const client = await globalThis.__redisClientPromise;
+  if (!client || !client.isOpen) {
+    globalThis.__redisClientPromise = undefined;
+    return getRedisClient();
+  }
+  return client;
 }
 
 const threadStore: Map<string, string> =
@@ -66,14 +101,41 @@ new Map<string, Set<{ controller: SSEController }>>();
 if (!globalThis.__sseThreadStore) globalThis.__sseThreadStore = threadStore;
 if (!globalThis.__sseSubscribers) globalThis.__sseSubscribers = subscribers;
 
-function readThreadState(threadId: string): ThreadState {
+async function readThreadState(threadId: string): Promise<ThreadState> {
   const serverState = globalThis.__sseLoad?.(threadId);
   if (serverState) return serverState;
+
+  try {
+    const redis = await getRedisClient();
+    if (redis) {
+      const value = await redis.get(`${REDIS_KEY_PREFIX}${threadId}`);
+      return {
+        content: value ?? "",
+        exists: value !== null,
+        readable: true,
+      };
+    }
+  } catch (err) {
+    console.error("[WS Fallback] Redis read failed:", err);
+    return { content: "", exists: false, readable: false };
+  }
+
   return {
     content: threadStore.get(threadId) ?? "",
     exists: threadStore.has(threadId),
     readable: true,
   };
+}
+
+async function persistThreadToRedis(
+  threadId: string,
+  content: string
+): Promise<void> {
+  const redis = await getRedisClient();
+  if (!redis) return;
+  await redis.set(`${REDIS_KEY_PREFIX}${threadId}`, content, {
+    EX: REDIS_TTL_SECONDS,
+  });
 }
 
 // ── Subscriber helpers ───────────────────────────────────────────────────
@@ -172,7 +234,7 @@ export async function GET(req: NextRequest) {
 
   // ── Polling mode (cross-instance catch-up) ──────────────────────────
   if (searchParams.get("poll") === "1") {
-    const state = readThreadState(threadId);
+    const state = await readThreadState(threadId);
     if (!state.readable) return storageReadErrorResponse();
 
     return new Response(
@@ -191,7 +253,7 @@ export async function GET(req: NextRequest) {
   }
 
   // ── Persistent SSE stream mode ──────────────────────────────────────
-  const initialState = readThreadState(threadId);
+  const initialState = await readThreadState(threadId);
   if (!initialState.readable) return storageReadErrorResponse();
 
   const encoder = new TextEncoder();
@@ -309,6 +371,9 @@ export async function POST(req: NextRequest) {
           `[WS Fallback] Stored thread ${threadId}, size: ${content.length} bytes (immediate: ${immediate})`
         );
       }
+
+      // Persist to Redis when configured (Vercel serverless cross-instance sync)
+      await persistThreadToRedis(threadId, content || "");
 
       // Push update to all connected SSE subscribers
       // (When the global bridge is active, this also reaches WebSocket clients)

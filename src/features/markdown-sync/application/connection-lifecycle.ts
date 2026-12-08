@@ -29,6 +29,7 @@ export interface MarkdownConnectionEffects {
   setStatus(status: MarkdownConnectionStatus): void;
   setAutoCloseCountdown(seconds: number | null): void;
   requestAutoClose(): void;
+  skipWebSocket?: boolean;
 }
 
 const platformScheduler: ConnectionScheduler = {
@@ -209,6 +210,16 @@ export class MarkdownConnectionLifecycle {
     this.clearRetryTimer();
     this.clearUpgradeTimer();
 
+    if (this.effects.skipWebSocket) {
+      this.effects.stopFallback();
+      this.fallbackActive = true;
+      this.upgradeAttempt = false;
+      this.crossDeploySyncStarted = false;
+      this.effects.startFallback();
+      this.effects.setStatus("fallback");
+      return;
+    }
+
     if (this.fallbackActive) {
       this.upgradeAttempt = true;
       this.effects.setStatus("fallback");
@@ -261,6 +272,12 @@ export class MarkdownConnectionLifecycle {
     this.closeRequested = false;
     this.effects.stopFallback();
     this.armInactivityTimer();
+    if (this.effects.skipWebSocket) {
+      this.fallbackActive = true;
+      this.effects.startFallback();
+      this.effects.setStatus("fallback");
+      return;
+    }
     this.effects.setStatus("connecting");
     this.beginWebSocketAttempt();
   }

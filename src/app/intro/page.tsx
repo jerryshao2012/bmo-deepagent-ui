@@ -869,6 +869,9 @@ function IntroPageContent() {
       startCrossDeploySync: startCrossDeployPolling,
       stopAllTransports,
       setStatus: updateWsStatus,
+      skipWebSocket:
+        typeof window !== "undefined" &&
+        window.location.hostname.toLowerCase().includes("vercel"),
       setAutoCloseCountdown: (seconds) => {
         if (lifecycleRef.current !== lifecycle) return;
         setAutoCloseSeconds(seconds);

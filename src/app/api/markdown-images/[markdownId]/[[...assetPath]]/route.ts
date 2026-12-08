@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
 import { createClient } from "redis";
+import { officeFamilyForFilename } from "@/lib/markdown-attachment-types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -70,8 +71,11 @@ async function handleRedisMarkdownImageRequest(
       for (const file of files) {
         const id = randomUUID();
         const bytes = Buffer.from(await file.arrayBuffer());
-        const contentType = file.type || "application/octet-stream";
         const filename = file.name || "attachment";
+        const contentType =
+          officeFamilyForFilename(filename) !== null
+            ? "application/octet-stream"
+            : file.type || "application/octet-stream";
         await redis.set(
           `${REDIS_ASSET_PREFIX}${markdownId}:${id}`,
           JSON.stringify({

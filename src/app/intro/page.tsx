@@ -158,6 +158,7 @@ function IntroPageContent() {
   const wsStatusRef = useRef<MarkdownConnectionStatus>(wsStatus);
   const eventSourceRef = useRef<EventSource | null>(null);
   const pollingIntervalRef = useRef<number | null>(null);
+  const fallbackSessionIdRef = useRef<number>(0);
   const sharedTextRef = useRef<string>("");
   const lastPollPushedRef = useRef<string | null>(null);
   const fallbackInitializedRef = useRef<boolean>(false);
@@ -518,6 +519,7 @@ function IntroPageContent() {
   );
 
   const stopFallback = useCallback(() => {
+    fallbackSessionIdRef.current += 1;
     pendingEditCoordinatorRef.current.stopFallback();
     const eventSource = eventSourceRef.current;
     eventSourceRef.current = null;
@@ -540,17 +542,27 @@ function IntroPageContent() {
 
   const startFallbackSSE = useCallback(() => {
     if (!threadId) return;
-    if (eventSourceRef.current) return;
+    if (eventSourceRef.current || pollingIntervalRef.current) return;
+
+    const sessionId = ++fallbackSessionIdRef.current;
+    const isPollingOnly =
+      typeof window !== "undefined" &&
+      (window.location.hostname.toLowerCase().includes("vercel") ||
+        new URLSearchParams(window.location.search).get("poll_only") === "1");
 
     fallbackInitializedRef.current = false;
     console.log(
-      "Initiating HTTP streaming (SSE) fallback for thread:",
+      isPollingOnly
+        ? "Initiating HTTP polling fallback for thread:"
+        : "Initiating HTTP streaming (SSE) fallback for thread:",
       threadId
     );
 
-    const eventSource = new EventSource(
-      `/api/ws-fallback?threadId=${encodeURIComponent(threadId)}`
-    );
+    const eventSource = isPollingOnly
+      ? null
+      : new EventSource(
+          `/api/ws-fallback?threadId=${encodeURIComponent(threadId)}`
+        );
     eventSourceRef.current = eventSource;
     const fallbackGeneration = pendingEditCoordinatorRef.current.startFallback(
       threadId,
@@ -575,7 +587,7 @@ function IntroPageContent() {
       {
         onReady: () => {
           if (
-            eventSourceRef.current !== eventSource ||
+            fallbackSessionIdRef.current !== sessionId ||
             activeThreadIdRef.current !== threadId
           ) {
             return;
@@ -585,7 +597,7 @@ function IntroPageContent() {
         },
         onWriteError: (error) => {
           if (
-            eventSourceRef.current === eventSource &&
+            fallbackSessionIdRef.current === sessionId &&
             activeThreadIdRef.current === threadId
           ) {
             console.error(
@@ -597,67 +609,74 @@ function IntroPageContent() {
       }
     );
 
-    eventSource.addEventListener("sync", (event) => {
-      if (eventSourceRef.current !== eventSource) return;
-      try {
-        const data = JSON.parse(event.data);
-        if (data.type === "sync") {
-          const incomingContent: string = data.content ?? "";
-          let pendingEdit =
-            pendingEditCoordinatorRef.current.pendingForThread(threadId);
-          if (
-            data.initial &&
-            !data.authoritative &&
-            !data.content &&
-            pendingEdit === null &&
-            sharedTextRef.current
-          ) {
-            lastPollPushedRef.current = sharedTextRef.current;
-            pendingEdit = pendingEditCoordinatorRef.current.publish(
-              threadId,
-              sharedTextRef.current,
-              true
-            );
-          }
-
-          if (data.initial && pendingEdit !== null) {
-            lastPollPushedRef.current = pendingEdit.content;
-            pendingEditCoordinatorRef.current.markFallbackInitialSeen(
-              fallbackGeneration
-            );
-            return;
-          }
-          if (pendingEdit !== null) {
-            return;
-          }
-          lastPollPushedRef.current = incomingContent;
-          applyContent(incomingContent);
-          if (data.initial) {
-            pendingEditCoordinatorRef.current.markFallbackInitialSeen(
-              fallbackGeneration
-            );
-          }
-        }
-      } catch (err) {
-        console.error("SSE error parsing message:", err);
-      }
-    });
-
-    eventSource.onerror = () => {
-      if (eventSourceRef.current !== eventSource) return;
-      if (eventSource.readyState === EventSource.CLOSED) {
-        // Fatal: server returned non-200, or close() was called explicitly
-        console.error(
-          "[SSE Fallback] Connection permanently closed. Will not auto-reconnect."
+    const handleSyncPayload = (data: {
+      type?: string;
+      content?: string;
+      initial?: boolean;
+      authoritative?: boolean;
+    }) => {
+      if (data.type !== "sync") return;
+      const incomingContent: string = data.content ?? "";
+      let pendingEdit =
+        pendingEditCoordinatorRef.current.pendingForThread(threadId);
+      if (
+        data.initial &&
+        !data.authoritative &&
+        !data.content &&
+        pendingEdit === null &&
+        sharedTextRef.current
+      ) {
+        lastPollPushedRef.current = sharedTextRef.current;
+        pendingEdit = pendingEditCoordinatorRef.current.publish(
+          threadId,
+          sharedTextRef.current,
+          true
         );
-        if (eventSourceRef.current === eventSource) {
-          eventSourceRef.current = null;
-        }
-      } else if (eventSource.readyState === EventSource.CONNECTING) {
-        // Expected: EventSource is auto-reconnecting after a timeout or transient failure
-        console.log("[SSE Fallback] Reconnecting to SSE stream...");
+      }
+
+      if (data.initial && pendingEdit !== null) {
+        lastPollPushedRef.current = pendingEdit.content;
+        pendingEditCoordinatorRef.current.markFallbackInitialSeen(
+          fallbackGeneration
+        );
+        return;
+      }
+      if (pendingEdit !== null) {
+        return;
+      }
+      lastPollPushedRef.current = incomingContent;
+      applyContent(incomingContent);
+      if (data.initial) {
+        pendingEditCoordinatorRef.current.markFallbackInitialSeen(
+          fallbackGeneration
+        );
       }
     };
+
+    if (eventSource) {
+      eventSource.addEventListener("sync", (event) => {
+        if (eventSourceRef.current !== eventSource) return;
+        try {
+          handleSyncPayload(JSON.parse(event.data));
+        } catch (err) {
+          console.error("SSE error parsing message:", err);
+        }
+      });
+
+      eventSource.onerror = () => {
+        if (eventSourceRef.current !== eventSource) return;
+        if (eventSource.readyState === EventSource.CLOSED) {
+          console.error(
+            "[SSE Fallback] Connection permanently closed. Continuing with HTTP polling."
+          );
+          if (eventSourceRef.current === eventSource) {
+            eventSourceRef.current = null;
+          }
+        } else if (eventSource.readyState === EventSource.CONNECTING) {
+          console.log("[SSE Fallback] Reconnecting to SSE stream...");
+        }
+      };
+    }
 
     // ── Cross-instance polling fallback ──────────────────────────────
     // On serverless platforms (Vercel) different function instances don't
@@ -668,28 +687,35 @@ function IntroPageContent() {
       clearInterval(pollingIntervalRef.current);
     }
     lastPollPushedRef.current = sharedTextRef.current;
-    pollingIntervalRef.current = window.setInterval(async () => {
+    let pollInFlight = false;
+
+    const runPoll = async (isInitial = false) => {
+      if (pollInFlight) return;
+      pollInFlight = true;
       try {
         if (
-          eventSourceRef.current !== eventSource ||
+          fallbackSessionIdRef.current !== sessionId ||
           activeThreadIdRef.current !== threadId
         ) {
           return;
         }
         if (
+          !isInitial &&
           pendingEditCoordinatorRef.current.pendingForThread(threadId) !== null
         ) {
           pendingEditCoordinatorRef.current.flushFallback(fallbackGeneration);
           return;
         }
-        if (!fallbackInitializedRef.current) return;
+        if (!isInitial && !fallbackInitializedRef.current) return;
         const requestVersion = contentVersionRef.current;
         const currentContent = sharedTextRef.current;
         const res = await fetch(
-          `/api/ws-fallback?threadId=${encodeURIComponent(threadId)}&poll=1`
+          `/api/ws-fallback?threadId=${encodeURIComponent(threadId)}&poll=1`,
+          { cache: "no-store" }
         );
         if (
-          eventSourceRef.current !== eventSource ||
+          (eventSource && eventSourceRef.current !== eventSource) ||
+          fallbackSessionIdRef.current !== sessionId ||
           activeThreadIdRef.current !== threadId
         ) {
           return;
@@ -697,8 +723,17 @@ function IntroPageContent() {
         if (!res.ok) return;
         const data = await res.json();
         if (
-          eventSourceRef.current !== eventSource ||
-          activeThreadIdRef.current !== threadId ||
+          (eventSource && eventSourceRef.current !== eventSource) ||
+          fallbackSessionIdRef.current !== sessionId ||
+          activeThreadIdRef.current !== threadId
+        ) {
+          return;
+        }
+        if (isInitial) {
+          handleSyncPayload({ ...data, initial: true });
+          return;
+        }
+        if (
           pendingEditCoordinatorRef.current.pendingForThread(threadId) !==
             null ||
           requestVersion !== contentVersionRef.current
@@ -715,8 +750,21 @@ function IntroPageContent() {
         }
       } catch {
         // Silently ignore transient poll failures
+      } finally {
+        pollInFlight = false;
       }
-    }, 3000);
+    };
+
+    if (isPollingOnly) {
+      void runPoll(true);
+    }
+
+    pollingIntervalRef.current = window.setInterval(
+      () => {
+        void runPoll(false);
+      },
+      isPollingOnly ? 1000 : 3000
+    );
   }, [threadId, applyContent]);
 
   const connectWS = useCallback(
@@ -871,7 +919,8 @@ function IntroPageContent() {
       setStatus: updateWsStatus,
       skipWebSocket:
         typeof window !== "undefined" &&
-        window.location.hostname.toLowerCase().includes("vercel"),
+        (window.location.hostname.toLowerCase().includes("vercel") ||
+          new URLSearchParams(window.location.search).get("poll_only") === "1"),
       setAutoCloseCountdown: (seconds) => {
         if (lifecycleRef.current !== lifecycle) return;
         setAutoCloseSeconds(seconds);

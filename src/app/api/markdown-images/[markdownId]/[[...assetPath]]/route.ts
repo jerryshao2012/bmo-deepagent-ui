@@ -7,7 +7,10 @@ import {
 } from "@vercel/blob";
 import { NextRequest } from "next/server";
 import { createClient } from "redis";
-import { officeFamilyForFilename } from "@/lib/markdown-attachment-types";
+import {
+  isHtmlFilename,
+  officeFamilyForFilename,
+} from "@/lib/markdown-attachment-types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -91,7 +94,8 @@ async function handleRedisMarkdownImageRequest(
               : randomUUID();
           const filename = item.filename || "attachment";
           const contentType =
-            officeFamilyForFilename(filename) !== null
+            officeFamilyForFilename(filename) !== null ||
+            isHtmlFilename(filename)
               ? "application/octet-stream"
               : item.content_type || "application/octet-stream";
           const size = typeof item.size === "number" ? item.size : 0;
@@ -126,7 +130,7 @@ async function handleRedisMarkdownImageRequest(
         const bytes = Buffer.from(await file.arrayBuffer());
         const filename = file.name || "attachment";
         const contentType =
-          officeFamilyForFilename(filename) !== null
+          officeFamilyForFilename(filename) !== null || isHtmlFilename(filename)
             ? "application/octet-stream"
             : file.type || "application/octet-stream";
 

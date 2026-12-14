@@ -421,6 +421,21 @@ export function isSupportedMarkdownPdfFile(
   return extendedEnabled && isPdfFilename(file.name);
 }
 
+export function isHtmlFilename(filename: string): boolean {
+  if (filename.includes("/") || filename.includes("\\")) return false;
+  const match = /^(.+)\.([^.]+)$/.exec(filename);
+  if (!match) return false;
+  const ext = match[2].toLowerCase();
+  return ext === "html" || ext === "htm";
+}
+
+export function isSupportedMarkdownHtmlFile(
+  file: MarkdownFileLike,
+  extendedEnabled = EXTENDED_MARKDOWN_ATTACHMENT_UPLOADS_ENABLED
+): boolean {
+  return extendedEnabled && isHtmlFilename(file.name);
+}
+
 export function isSupportedMarkdownAttachmentFile(
   file: MarkdownFileLike,
   extendedEnabled = EXTENDED_MARKDOWN_ATTACHMENT_UPLOADS_ENABLED
@@ -428,7 +443,8 @@ export function isSupportedMarkdownAttachmentFile(
   return (
     isSupportedMarkdownArchiveFile(file, extendedEnabled) ||
     isSupportedMarkdownOfficeFile(file, extendedEnabled) ||
-    isSupportedMarkdownPdfFile(file, extendedEnabled)
+    isSupportedMarkdownPdfFile(file, extendedEnabled) ||
+    isSupportedMarkdownHtmlFile(file, extendedEnabled)
   );
 }
 
@@ -438,9 +454,11 @@ export function isMarkdownAttachmentAsset(asset: MarkdownAssetLike): boolean {
     isMarkdownArchiveContentType(normalizedContentType) ||
     normalizedContentType === "application/pdf" ||
     normalizedContentType === "application/x-pdf" ||
+    (normalizedContentType === "text/html" && isHtmlFilename(asset.filename)) ||
     (normalizedContentType === "application/octet-stream" &&
       (officeFamilyForFilename(asset.filename) !== null ||
-        isPdfFilename(asset.filename)))
+        isPdfFilename(asset.filename) ||
+        isHtmlFilename(asset.filename)))
   );
 }
 
@@ -452,6 +470,7 @@ export function markdownAttachmentLabel(filename: string): string {
   const archiveLabel = markdownArchiveLabel(filename);
   if (archiveLabel) return archiveLabel;
   if (isPdfFilename(filename)) return "PDF document";
+  if (isHtmlFilename(filename)) return "HTML document";
   const officeFamily = officeFamilyForFilename(filename);
   return officeFamily
     ? MARKDOWN_OFFICE_FAMILIES[officeFamily].label

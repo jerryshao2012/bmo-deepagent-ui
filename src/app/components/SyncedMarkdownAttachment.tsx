@@ -5,6 +5,7 @@ import { Download, File, FileArchive, FileText, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
 import {
+  isHtmlFilename,
   isPdfFilename,
   markdownArchiveLabel,
   markdownAttachmentLabel,
@@ -34,7 +35,7 @@ export function SyncedMarkdownAttachment({
   const formattedSize = formatMarkdownAttachmentSize(size);
   const attachmentLabel = markdownAttachmentLabel(filename);
   const isArchive = markdownArchiveLabel(filename) !== null;
-  const isPdf = isPdfFilename(filename);
+  const isPdf = isPdfFilename(filename) || isHtmlFilename(filename);
   const description = formattedSize
     ? `${attachmentLabel} · ${formattedSize}`
     : attachmentLabel;

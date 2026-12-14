@@ -8,6 +8,7 @@ import {
   MARKDOWN_OFFICE_FAMILIES,
   isMarkdownArchiveContentType,
   isMarkdownAttachmentAsset,
+  isHtmlFilename,
   isPdfFilename,
   isSupportedMarkdownArchiveFile,
   isSupportedMarkdownAttachmentFile,
@@ -629,6 +630,41 @@ test("recognizes PDF documents, respects gate, and detects stored PDF assets", (
     isMarkdownAttachmentAsset({
       filename: "report.pdf",
       contentType: "application/octet-stream",
+    }),
+    true
+  );
+});
+
+test("recognizes HTML documents, respects gate, and detects stored HTML assets", () => {
+  assert.equal(isHtmlFilename("report.html"), true);
+  assert.equal(isHtmlFilename("REPORT.HTM"), true);
+  assert.equal(isHtmlFilename("dir/report.html"), false);
+  assert.equal(markdownAttachmentLabel("report.html"), "HTML document");
+  assert.equal(
+    isSupportedMarkdownAttachmentFile({
+      name: "report.html",
+      type: "text/html",
+    }),
+    true
+  );
+  assert.equal(
+    isSupportedMarkdownAttachmentFile(
+      { name: "report.html", type: "text/html" },
+      false
+    ),
+    false
+  );
+  assert.equal(
+    isMarkdownAttachmentAsset({
+      filename: "report.html",
+      contentType: "application/octet-stream",
+    }),
+    true
+  );
+  assert.equal(
+    isMarkdownAttachmentAsset({
+      filename: "report.html",
+      contentType: "text/html",
     }),
     true
   );

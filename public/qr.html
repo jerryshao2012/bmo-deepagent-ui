@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>QR Label Generator</title>
+    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100dvh;
+        background: #f5f6fa;
+        color: #1e1e1e;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding: max(12px, env(safe-area-inset-top)) 12px max(16px, env(safe-area-inset-bottom));
+        gap: 12px;
+      }
+      .tabs {
+        display: flex;
+        width: 100%;
+        max-width: 520px;
+        background: #e4e7ec;
+        padding: 4px;
+        border-radius: 10px;
+        gap: 4px;
+      }
+      .tab-btn {
+        flex: 1;
+        padding: 10px 12px;
+        border: none;
+        border-radius: 8px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        background: transparent;
+        color: #475467;
+      }
+      .tab-btn.active {
+        background: #fff;
+        color: #1e1e1e;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+      }
+      .panel {
+        width: 100%;
+        max-width: 520px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+      }
+      .panel[hidden] {
+        display: none;
+      }
+      form {
+        width: 100%;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+        background: #fff;
+        padding: 14px;
+        border-radius: 10px;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+      }
+      label {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      input {
+        width: 100%;
+        padding: 9px 10px;
+        border: 1px solid #d0d5dd;
+        border-radius: 6px;
+        font-size: 15px;
+      }
+      .actions {
+        grid-column: 1 / -1;
+        display: flex;
+        gap: 8px;
+      }
+      button.action {
+        flex: 1;
+        padding: 10px 14px;
+        border: none;
+        border-radius: 6px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        background: #1e1e1e;
+        color: #fff;
+      }
+      button.secondary {
+        background: #475467;
+      }
+      canvas {
+        width: 100%;
+        max-width: 440px;
+        height: auto;
+        border-radius: 8px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+        background: #fff;
+      }
+      .share-card {
+        width: 100%;
+        background: #fff;
+        padding: 18px;
+        border-radius: 10px;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+      }
+      .share-card canvas {
+        max-width: 280px;
+        box-shadow: none;
+      }
+      .url-text {
+        width: 100%;
+        font-size: 12px;
+        color: #475467;
+        word-break: break-all;
+        text-align: center;
+        background: #f9fafb;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid #eaecf0;
+      }
+      .error {
+        color: #b42318;
+        font-size: 14px;
+      }
+      @media (max-width: 420px) {
+        form {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="tabs" role="tablist">
+      <button class="tab-btn active" type="button" data-tab="label">QR</button>
+      <button class="tab-btn" type="button" data-tab="url">URL</button>
+    </div>
+
+    <div id="panel-label" class="panel">
+      <form id="qr-form">
+        <input id="code" name="code" type="text" inputmode="numeric" value="28024" required />
+        <input id="end" name="end" type="text" value="17-08-2027" required />
+        <div class="actions">
+          <button class="action" type="submit">Generate</button>
+          <button class="action secondary" type="button" id="download">Download PNG</button>
+        </div>
+      </form>
+      <div id="error" class="error" hidden></div>
+      <canvas id="label-canvas" width="800" height="950"></canvas>
+    </div>
+
+    <div id="panel-url" class="panel" hidden>
+      <div class="share-card">
+        <canvas id="url-canvas" width="320" height="320"></canvas>
+        <div id="url-text" class="url-text"></div>
+        <button class="action" type="button" id="copy-url" style="width: 100%">Copy URL</button>
+      </div>
+    </div>
+
+    <script>
+      const STEP = 1n << 29n;
+      const OFFSET = 65621n;
+
+      function generateMainCode(subCode) {
+        const mainInt = (BigInt(subCode) - 1n) * STEP + OFFSET;
+        return mainInt.toString().padStart(18, "0");
+      }
+
+      function drawCenteredText(ctx, text, y, font, fill, width = 800) {
+        ctx.font = font;
+        ctx.fillStyle = fill;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.fillText(text, width / 2, y);
+      }
+
+      function drawQrModules(ctx, data, x, y, size) {
+        if (typeof qrcode !== "function") {
+          throw new Error("QR library failed to load.");
+        }
+        const qr = qrcode(0, "M");
+        qr.addData(data);
+        qr.make();
+        const count = qr.getModuleCount();
+        const cell = size / count;
+        ctx.fillStyle = "#000000";
+        for (let r = 0; r < count; r++) {
+          for (let c = 0; c < count; c++) {
+            if (qr.isDark(r, c)) {
+              ctx.fillRect(
+                Math.floor(x + c * cell),
+                Math.floor(y + r * cell),
+                Math.ceil(cell),
+                Math.ceil(cell),
+              );
+            }
+          }
+        }
+      }
+
+      function renderLabel(subCode, endValidity) {
+        const errorEl = document.getElementById("error");
+        errorEl.hidden = true;
+
+        if (!/^\d+$/.test(subCode.trim())) {
+          errorEl.textContent = "Invalid code: must be an integer.";
+          errorEl.hidden = false;
+          return;
+        }
+
+        const qrData = generateMainCode(subCode.trim());
+        const W = 800;
+        const H = 950;
+        const topH = 350;
+        const bottomH = 70;
+        const canvas = document.getElementById("label-canvas");
+        const ctx = canvas.getContext("2d");
+
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, W, H);
+
+        ctx.fillStyle = "rgb(198, 202, 224)";
+        ctx.fillRect(0, 0, W, topH);
+        ctx.fillRect(0, H - bottomH, W, bottomH);
+
+        drawCenteredText(ctx, "SAMPLE", 70, "54px Arial, sans-serif", "rgb(30, 30, 30)", W);
+        drawQrModules(ctx, qrData, 200, 280, 400);
+        drawCenteredText(ctx, qrData, 715, "36px Arial, sans-serif", "#000000", W);
+        drawCenteredText(ctx, subCode.trim(), 765, "38px Arial, sans-serif", "#000000", W);
+        drawCenteredText(
+          ctx,
+          `End validity: ${endValidity}`,
+          H - bottomH + 10,
+          "40px Arial, sans-serif",
+          "rgb(20, 20, 20)",
+          W,
+        );
+      }
+
+      function renderUrlQr() {
+        const url = window.location.href;
+        const canvas = document.getElementById("url-canvas");
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        drawQrModules(ctx, url, 16, 16, canvas.width - 32);
+        document.getElementById("url-text").textContent = url;
+      }
+
+      const params = new URLSearchParams(window.location.search);
+      const codeInput = document.getElementById("code");
+      const endInput = document.getElementById("end");
+
+      if (params.has("code")) codeInput.value = params.get("code");
+      if (params.has("end")) endInput.value = params.get("end");
+
+      document.querySelectorAll(".tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tab = btn.dataset.tab;
+          document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+          document.getElementById("panel-label").hidden = tab !== "label";
+          document.getElementById("panel-url").hidden = tab !== "url";
+          if (tab === "url") renderUrlQr();
+        });
+      });
+
+      document.getElementById("qr-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const nextParams = new URLSearchParams({
+          code: codeInput.value,
+          end: endInput.value,
+        });
+        history.replaceState(null, "", `?${nextParams.toString()}`);
+        renderLabel(codeInput.value, endInput.value);
+      });
+
+      document.getElementById("download").addEventListener("click", () => {
+        const canvas = document.getElementById("label-canvas");
+        const link = document.createElement("a");
+        link.download = `test_label_${codeInput.value.trim() || "sample"}.png`;
+        link.href = canvas.toDataURL("image/png");
+        link.click();
+      });
+
+      document.getElementById("copy-url").addEventListener("click", async (e) => {
+        await navigator.clipboard.writeText(window.location.href);
+        const btn = e.currentTarget;
+        btn.textContent = "Copied!";
+        setTimeout(() => (btn.textContent = "Copy URL"), 1500);
+      });
+
+      renderLabel(codeInput.value, endInput.value);
+    </script>
+  </body>
+</html>

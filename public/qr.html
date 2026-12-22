@@ -133,7 +133,7 @@
       .actions {
         grid-column: 1 / -1;
         display: grid;
-        grid-template-columns: 1fr 1fr;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 8px;
       }
       button.action {
@@ -146,6 +146,11 @@
         background: var(--accent);
         color: #fff;
         transition: background 0.15s ease, transform 0.1s ease;
+      }
+      .actions button.action {
+        min-width: 0;
+        padding: 10px 10px;
+        white-space: nowrap;
       }
       button.action:hover {
         background: var(--accent-hover);
@@ -209,6 +214,15 @@
         font-size: 13px;
         font-weight: 500;
       }
+      @media (max-width: 360px) {
+        .actions {
+          gap: 6px;
+        }
+        .actions button.action {
+          padding: 10px 6px;
+          font-size: 13px;
+        }
+      }
     </style>
   </head>
   <body>
@@ -247,7 +261,8 @@
           />
           <div class="actions">
             <button class="action" type="submit">Generate</button>
-            <button class="action secondary" type="button" id="download">Download PNG</button>
+            <button class="action secondary" type="button" id="download">Download</button>
+            <button class="action secondary" type="button" id="clipboard">Copy</button>
           </div>
         </form>
         <div id="error" class="error" hidden></div>
@@ -400,6 +415,71 @@
         link.download = `test_label_${codeInput.value.trim() || "sample"}.png`;
         link.href = canvas.toDataURL("image/png");
         link.click();
+      });
+
+      let copyResetTimer;
+      function setCopyButtonLabel(btn, text) {
+        clearTimeout(copyResetTimer);
+        btn.textContent = text;
+        copyResetTimer = setTimeout(() => {
+          btn.textContent = "Copy";
+        }, 1500);
+      }
+
+      async function copyCanvasPng(canvas) {
+        const blobPromise = new Promise((resolve, reject) => {
+          canvas.toBlob((blob) => {
+            if (blob) resolve(blob);
+            else reject(new Error("Failed to create PNG image."));
+          }, "image/png");
+        });
+        blobPromise.catch(() => {});
+
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": blobPromise })]);
+        } catch (err) {
+          if (err instanceof TypeError) {
+            const blob = await blobPromise;
+            await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      document.getElementById("clipboard").addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const errorEl = document.getElementById("error");
+        const canvas = document.getElementById("label-canvas");
+
+        if (!window.isSecureContext) {
+          errorEl.textContent = "Copy requires HTTPS or localhost. Use Download instead.";
+          errorEl.hidden = false;
+          setCopyButtonLabel(btn, "Failed");
+          return;
+        }
+
+        if (
+          !navigator.clipboard?.write ||
+          typeof ClipboardItem === "undefined" ||
+          (typeof ClipboardItem.supports === "function" && !ClipboardItem.supports("image/png"))
+        ) {
+          errorEl.textContent = "Image copy is not supported in this browser. Use Download instead.";
+          errorEl.hidden = false;
+          setCopyButtonLabel(btn, "Failed");
+          return;
+        }
+
+        try {
+          await copyCanvasPng(canvas);
+          errorEl.hidden = true;
+          errorEl.textContent = "";
+          setCopyButtonLabel(btn, "Copied!");
+        } catch {
+          errorEl.textContent = "Could not copy image to clipboard. Use Download instead.";
+          errorEl.hidden = false;
+          setCopyButtonLabel(btn, "Failed");
+        }
       });
 
       document.getElementById("copy-url").addEventListener("click", async (e) => {
